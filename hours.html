@@ -338,9 +338,13 @@ function note(t) { const n = $("#storeNote"); n.textContent = t; n.hidden = !t; 
 /* ---------- calculations ---------- */
 /* A month's period: its own shifts up to "paid until", plus last month's shifts after last month's "paid until". */
 const byTime = (a, b) => (a.date + a.start).localeCompare(b.date + b.start);
-const carriedIn = () => S.prev.paidUntil ? S.prev.shifts.filter(s => s.date > S.prev.paidUntil).map(s => ({ ...s, _m: prevKey() })) : [];
+/* Job days the user chose to count as normal hours join their month like shifts (as office time; their rate is ignored). */
+const jobDaysIn = key => S.jobs.filter(j => j.inHours).flatMap(j => (j.days || []).filter(d => d.date.startsWith(key + "-"))
+  .map(d => ({ ...d, place: "office", _job: j.id, _jobName: j.name })));
+const monthShifts = (key, doc) => [...doc.shifts, ...jobDaysIn(key)];
+const carriedIn = () => S.prev.paidUntil ? monthShifts(prevKey(), S.prev).filter(s => s.date > S.prev.paidUntil).map(s => ({ ...s, _m: prevKey() })) : [];
 const isLater = s => !!S.data.paidUntil && s.date > S.data.paidUntil;
-const periodRows = () => [...carriedIn(), ...S.data.shifts.filter(s => !isLater(s)).map(s => ({ ...s, _m: S.month }))];
+const periodRows = () => [...carriedIn(), ...monthShifts(S.month, S.data).filter(s => !isLater(s)).map(s => ({ ...s, _m: S.month }))];
 const sorted = () => periodRows().sort(byTime);
 const totalMin = () => periodRows().reduce((t, s) => t + durOf(s), 0);
 const quotaMin = () => Math.round((+S.settings.quota || 80) * 60);
@@ -395,16 +399,20 @@ function renderShifts() {
   // Newest first: latest shift at the top, last month's carried shifts at the bottom
   const newest = (a, b) => byTime(b, a);
   const carried = carriedIn().sort(newest);
-  const list = S.data.shifts.map(s => ({ ...s, _m: S.month })).sort(newest);
+  const list = monthShifts(S.month, S.data).map(s => ({ ...s, _m: S.month })).sort(newest);
   const nextName = monthName(addMonths(S.month, 1));
   const row = s => { const d = parseDate(s.date), later = s._m === S.month && isLater(s); return `
         <button class="shift${later ? " later" : ""}" data-id="${esc(s.id)}" data-m="${s._m}">
-          <div class="day ${s.place === "home" ? "home" : "office"}"><b class="num">${pad(d.getDate())}</b><span>${WD[d.getDay()]}</span></div>
-          <div class="mid"><span class="times num">${esc(s.start)}–${esc(s.end)}</span><span class="chip ${s.place === "home" ? "home" : "office"}">${s.place === "home" ? "Home" : "Office"}</span>${later ? `<span class="chip next">→ ${nextName}</span>` : ""}</div>
+          <div class="day ${s._job ? "job" : s.place === "home" ? "home" : "office"}"><b class="num">${pad(d.getDate())}</b><span>${WD[d.getDay()]}</span></div>
+          <div class="mid"><span class="times num">${esc(s.start)}–${esc(s.end)}</span>${s._job ? `<span class="chip next">${esc(s._jobName)}</span>` : `<span class="chip ${s.place === "home" ? "home" : "office"}">${s.place === "home" ? "Home" : "Office"}</span>`}${later ? `<span class="chip next">→ ${nextName}</span>` : ""}</div>
           <div class="dur num">${hm(durOf(s))}</div>
         </button>`; };
   const carriedHtml = carried.length ? `<div class="section"><div class="label" style="display:flex;justify-content:space-between"><span>From ${monthName(prevKey())} · after paid date</span><span class="num">${hm(carried.reduce((t, s) => t + durOf(s), 0))}</span></div><div class="list">${carried.map(row).join("")}</div></div>` : "";
-  const bind = () => { const all = [...carried, ...list]; document.querySelectorAll(".shift").forEach(b => b.onclick = () => openShift(all.find(s => s.id === b.dataset.id && s._m === b.dataset.m), b.dataset.m)); };
+  const bind = () => { const all = [...carried, ...list]; document.querySelectorAll(".shift").forEach(b => b.onclick = () => {
+    const s = all.find(x => x.id === b.dataset.id && x._m === b.dataset.m);
+    if (s && s._job) { S.tab = "jobs"; S.jobOpen = s._job; render(); window.scrollTo({ top: 0 }); return; } // job days are edited in their job
+    openShift(s, b.dataset.m);
+  }); };
   if (!list.length) {
     $("#view").innerHTML = `<div class="section"><div class="empty"><b>No shifts in ${esc(monthLabel(S.month))}</b>Tap <strong>Add shift</strong> to log your first day. Office is selected by default.</div></div>` + carriedHtml;
     bind(); return;
@@ -512,7 +520,7 @@ function renderExport() {
   const outTot = rows.reduce((a, r) => a + r.out, 0);
   const tot = totalMin(), q = quotaMin(), b = billParts();
   const nEx = S.data.extras.length;
-  const openJobs = S.jobs.filter(x => !x.billed);
+  const openJobs = S.jobs.filter(x => !x.billed && !x.inHours);
   let msg;
   if (!rows.length) msg = "Add shifts to see the export.";
   else if (all) msg = `Every shift exactly as you logged it, ${hm(tot)} in total.`;
@@ -592,13 +600,13 @@ function renderJobs() {
   if (!j) {
     const list = [...S.jobs].sort((a, b) => (a.billed - b.billed) || String(b.created || "").localeCompare(String(a.created || "")));
     $("#view").innerHTML = list.length ? `
-      <div class="section"><div class="label">Separate from your monthly hours</div>
+      <div class="section"><div class="label">Your jobs</div>
         <div class="list">${list.map(x => `
-          <button class="job${x.billed ? " billed" : ""}" data-job="${esc(x.id)}">
+          <button class="job${x.billed && !x.inHours ? " billed" : ""}" data-job="${esc(x.id)}">
             <div class="job-main"><b>${esc(x.name)}</b><span class="num">${(x.days || []).length} day${(x.days || []).length === 1 ? "" : "s"} · ${hm(jobMin(x))} h</span></div>
-            <div class="job-amt"><b class="num">${eur(jobTotal(x))}</b>${x.billed ? `<span class="chip next">Billed</span>` : ""}</div>
+            <div class="job-amt">${x.inHours ? `<span class="chip office">In monthly hours</span>` : `<b class="num">${eur(jobTotal(x))}</b>${x.billed ? `<span class="chip next">Billed</span>` : ""}`}</div>
           </button>`).join("")}</div></div>`
-      : `<div class="section"><div class="empty"><b>No jobs yet</b>A job is a one-off task with its own days and its own invoice, for example a 3D model of a building. Its hours never count toward your monthly hours. Tap <strong>New job</strong> to start one.</div></div>`;
+      : `<div class="section"><div class="empty"><b>No jobs yet</b>A job is a one-off task with its own days and its own invoice, for example a 3D model of a building. Its hours don't count toward your monthly hours, unless you switch that on for the job. Tap <strong>New job</strong> to start one.</div></div>`;
     document.querySelectorAll("[data-job]").forEach(b => b.onclick = () => { S.jobOpen = b.dataset.job; render(); window.scrollTo({ top: 0 }); });
     return;
   }
@@ -607,13 +615,17 @@ function renderJobs() {
   $("#view").innerHTML = `
     <div class="section"><button class="back" id="jobBack">‹ All jobs</button></div>
     <div class="section"><div class="card" style="display:flex;flex-direction:column;gap:12px">
-      <label class="field"><span>Job name (shown on the invoice)</span><input type="text" id="jName" value="${esc(j.name)}" maxlength="80"></label>
+      <label class="field"><span>Job name</span><input type="text" id="jName" value="${esc(j.name)}" maxlength="80"></label>
+      <div class="field"><span>How it's paid</span><div class="seg" id="jMode">
+        <button type="button" data-v="invoice" aria-pressed="${!j.inHours}">Own invoice</button>
+        <button type="button" data-v="hours" aria-pressed="${!!j.inHours}">Monthly hours</button></div></div>
+      ${j.inHours ? `<p class="muted-sm" style="margin:0">These days count as normal office hours in the month they were worked: toward your ${+S.settings.quota || 80} h, overtime and the hour sheets. The job rate isn't used and there's no separate invoice.</p>` : `
       <div class="row2">
         <label class="field"><span>Rate (€/h)</span><input type="number" id="jRate" min="0" step="0.5" inputmode="decimal" value="${+j.rate || 0}"></label>
         <div class="field"><span>Status</span><div class="seg" id="jStatus">
           <button type="button" data-v="open" aria-pressed="${!j.billed}">Open</button>
           <button type="button" data-v="billed" aria-pressed="${!!j.billed}">Billed</button></div></div>
-      </div>
+      </div>`}
     </div></div>
     <div class="section"><div class="label" style="display:flex;justify-content:space-between"><span>Days worked</span><span class="num">${hm(min)}</span></div>
       ${days.length ? `<div class="list">${days.map(d => { const x = parseDate(d.date); return `
@@ -624,19 +636,27 @@ function renderJobs() {
         </button>`; }).join("")}</div>`
       : `<div class="empty">No days yet. Tap <strong>Add day</strong> for each day you worked on this job.</div>`}
     </div>
-    <div class="section"><div class="card">
+    <div class="section">${j.inHours ? `<div class="card">
+      <div class="kv"><span>Hours added to your months</span><b class="num">${hm(min)} h</b></div>
+      ${[...new Set(days.map(d => d.date.slice(0, 7)))].sort().map(k => `<div class="kv"><span>${esc(monthLabel(k))}</span><b class="num">${hm(days.filter(d => d.date.startsWith(k + "-")).reduce((t, d) => t + durOf(d), 0))} h</b></div>`).join("")}
+    </div>` : `<div class="card">
       <div class="kv"><span>Hours</span><b class="num">${hm(min)} h <span style="color:var(--muted);font-weight:400">(${dec(min)})</span></b></div>
       <div class="kv"><span>Rate</span><b class="num">${eur(+j.rate || 0)} / h</b></div>
       <div class="kv total"><span>Invoice total</span><b class="num">${eur(jobTotal(j))}</b></div>
     </div>
-    <div class="actions"><button class="btn primary" id="jobPdf" ${days.length ? "" : "disabled"}>Download invoice (PDF)</button></div>
+    <div class="actions"><button class="btn primary" id="jobPdf" ${days.length ? "" : "disabled"}>Download invoice (PDF)</button></div>`}
     <div class="actions"><button class="btn ghost danger" id="jobDel">Delete job</button></div></div>`;
   $("#jobBack").onclick = () => { S.jobOpen = null; render(); window.scrollTo({ top: 0 }); };
   let nt; $("#jName").oninput = e => { const v = e.target.value; clearTimeout(nt); nt = setTimeout(() => { S.jobs = S.jobs.map(x => x.id === j.id ? { ...x, name: v.trim() || "Untitled job" } : x); saveJobs(); }, 600); };
-  $("#jRate").onchange = e => { const r = parseFloat(e.target.value); updateJob(j.id, x => ({ ...x, rate: r >= 0 ? r : 0 })); render(); };
+  document.querySelectorAll("#jMode button").forEach(b => b.onclick = () => {
+    const on = b.dataset.v === "hours"; if (on === !!j.inHours) return;
+    updateJob(j.id, x => ({ ...x, inHours: on })); render();
+    toast(on ? "Now counted in your monthly hours" : "Now billed with its own invoice");
+  });
+  const jr = $("#jRate"); if (jr) jr.onchange = e => { const r = parseFloat(e.target.value); updateJob(j.id, x => ({ ...x, rate: r >= 0 ? r : 0 })); render(); };
   document.querySelectorAll("#jStatus button").forEach(b => b.onclick = () => { updateJob(j.id, x => ({ ...x, billed: b.dataset.v === "billed" })); render(); });
   document.querySelectorAll("[data-day]").forEach(b => b.onclick = () => openJobDay(j, j.days.find(d => d.id === b.dataset.day)));
-  $("#jobPdf").onclick = () => downloadJobInvoice(openJob());
+  const jp = $("#jobPdf"); if (jp) jp.onclick = () => downloadJobInvoice(openJob());
   const del = $("#jobDel"); let armed = false;
   del.onclick = () => {
     if (!armed) { armed = true; del.textContent = `Tap again to delete "${j.name}" and its ${days.length} day${days.length === 1 ? "" : "s"}`; setTimeout(() => { armed = false; if (del.isConnected) del.textContent = "Delete job"; }, 4000); return; }
@@ -861,7 +881,7 @@ async function importData(text) {
         if (!j || typeof j.name !== "string" || (j.id && have.has(String(j.id)))) continue;
         const days = (Array.isArray(j.days) ? j.days : []).filter(d => d && /^\d{4}-\d{2}-\d{2}$/.test(d.date) && okT(d.start) && okT(d.end))
           .map(d => ({ id: uid(), date: d.date, start: d.start, end: d.end }));
-        list.push({ id: j.id ? String(j.id).slice(0, 40) : uid(), name: j.name.slice(0, 80), rate: +j.rate >= 0 ? +j.rate : 0, billed: !!j.billed, created: typeof j.created === "string" ? j.created : new Date().toISOString(), days });
+        list.push({ id: j.id ? String(j.id).slice(0, 40) : uid(), name: j.name.slice(0, 80), rate: +j.rate >= 0 ? +j.rate : 0, billed: !!j.billed, inHours: !!j.inHours, created: typeof j.created === "string" ? j.created : new Date().toISOString(), days });
         nJobs++;
       }
       await Store.save("jobs/all", { list });
